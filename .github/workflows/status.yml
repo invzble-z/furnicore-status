@@ -1,0 +1,53 @@
+# Kênh dự phòng thông báo sự cố (research R6). Chép vào `.github/workflows/status.yml` của repo công khai
+# furnicore-status. Secret: STATUS_SIGNING_KEY (khóa TRẠNG THÁI). Biến: HEALTH_URL = https://license.<tên-miền>/v1/health.
+name: status
+on:
+  schedule:
+    # Mỗi 10 phút kiểm health; lỗi 2 lần liên tiếp → bật sự cố (hiệu lực 24 h, gia hạn mỗi lần còn lỗi); khỏe → tắt.
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      incident:
+        description: "Bật thông báo sự cố (true/false)"
+        required: true
+        default: "true"
+      message:
+        description: "Lời nhắn hiện trên app"
+        required: false
+        default: "Máy chủ bản quyền đang bảo trì"
+      hours:
+        description: "Hiệu lực (giờ, 1..168)"
+        required: false
+        default: "24"
+permissions:
+  contents: write
+concurrency:
+  group: status
+  cancel-in-progress: false
+jobs:
+  status:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Ký status.json (lịch)
+        if: github.event_name == 'schedule'
+        env:
+          STATUS_SIGNING_KEY: ${{ secrets.STATUS_SIGNING_KEY }}
+        run: node scripts/sign-status.mjs schedule --health "${{ vars.HEALTH_URL }}" --state state.json
+      - name: Ký status.json (bật / tắt tay)
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          STATUS_SIGNING_KEY: ${{ secrets.STATUS_SIGNING_KEY }}
+          INCIDENT: ${{ inputs.incident }}
+          MESSAGE: ${{ inputs.message }}
+          HOURS: ${{ inputs.hours }}
+        run: node scripts/sign-status.mjs dispatch --incident "$INCIDENT" --message "$MESSAGE" --hours "$HOURS"
+      - name: Đẩy thay đổi
+        run: |
+          git config user.name "furnicore-status-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add status.json state.json 2>/dev/null || true
+          git diff --cached --quiet || (git commit -m "status: cập nhật thông báo sự cố" && git push)

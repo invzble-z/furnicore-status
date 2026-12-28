@@ -14,6 +14,13 @@ export const CONTEXT = "FC-STATUS-v1";
 export const MAX_HOURS = 168;
 /** Tự bật khi health lỗi chừng này lần liên tiếp. */
 export const FAILURES_TO_INCIDENT = 2;
+/** Hiệu lực mỗi lần lịch tự ký. */
+const SCHEDULE_HOURS = 24;
+/**
+ * Máy chủ khỏe: còn từ chừng này giờ trở xuống thì ký lại. GitHub hay chạy lịch trễ (12/2026: 4–8 giờ một lần dù đặt
+ * 10 phút), nên phải chừa đủ rộng để tệp không hết hạn giữa hai lần chạy.
+ */
+export const RENEW_BELOW_HOURS = 12;
 const HOUR = 3_600_000;
 
 export function buildStatus({ incident, message, hours, now }) {
@@ -52,6 +59,33 @@ export function nextState(prev, healthOk) {
   return { failures, incident: Boolean(prev?.incident) || failures >= FAILURES_TO_INCIDENT };
 }
 
+/** Nội dung `status.json` đang có; tệp mẫu chưa ký hoặc hỏng → null. Không kiểm chữ ký: chỉ để biết khi nào ký lại. */
+export function readPayload(text) {
+  try {
+    const payload = JSON.parse(Buffer.from(JSON.parse(text).p, "base64url").toString("utf8"));
+    return Number.isFinite(payload?.valid_until) ? payload : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Logic thuần của một lần chạy theo lịch: trạng thái mới + nội dung cần ký (null = giữ tệp đang có). */
+export function planSchedule({ prev, current, healthy, now }) {
+  const state = nextState(prev, healthy);
+  const sign = (incident, message) => ({
+    state,
+    payload: buildStatus({ incident, message, hours: SCHEDULE_HOURS, now }),
+  });
+  if (state.incident) return sign(true, "Máy chủ bản quyền đang bảo trì");
+  if (prev?.incident) return sign(false, "");
+  // Lỗi lần đầu, chưa đủ để báo sự cố: không ký thêm lời "bình thường".
+  if (!healthy) return { state, payload: null };
+  const left = (current?.valid_until ?? 0) - now;
+  // Sự cố bật tay (lịch không biết): giữ đến hết hiệu lực người bán đã chọn.
+  const keep = current?.incident ? left > 0 : left > RENEW_BELOW_HOURS * HOUR;
+  return keep ? { state, payload: null } : sign(false, "");
+}
+
 function arg(args, name, fallback) {
   const i = args.indexOf(`--${name}`);
   return i >= 0 ? args[i + 1] : fallback;
@@ -82,16 +116,18 @@ async function main(argv) {
   } else if (mode === "schedule") {
     const stateFile = arg(args, "state", "state.json");
     const prev = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, "utf8")) : null;
-    const next = nextState(prev, await healthOk(arg(args, "health")));
-    writeFileSync(stateFile, JSON.stringify(next) + "\n");
-    // Không đổi gì (vẫn khỏe, vẫn tắt) → không ký lại, tránh commit thừa.
-    if (!next.incident && !prev?.incident && existsSync("status.json")) return;
-    payload = buildStatus({
-      incident: next.incident,
-      message: next.incident ? "Máy chủ bản quyền đang bảo trì" : "",
-      hours: 24,
+    const current = existsSync("status.json")
+      ? readPayload(readFileSync("status.json", "utf8"))
+      : null;
+    const plan = planSchedule({
+      prev,
+      current,
+      healthy: await healthOk(arg(args, "health")),
       now,
     });
+    writeFileSync(stateFile, JSON.stringify(plan.state) + "\n");
+    if (!plan.payload) return;
+    payload = plan.payload;
   } else {
     throw new Error("dùng: sign-status.mjs schedule|dispatch …");
   }
